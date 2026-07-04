@@ -3,7 +3,7 @@ const pool = require("../config/db");
 const TASK_SELECT = `
   SELECT
     t.id, t.title, t.description, t.priority, t.status, t.deadline,
-    t.created_at, t.updated_at,
+    t.created_at, t.updated_at, t.project_id,
     t.assigned_to, t.assigned_by,
     au.name AS assignee_name, au.email AS assignee_email,
     bu.name AS assigner_name
@@ -12,28 +12,61 @@ const TASK_SELECT = `
   LEFT JOIN users bu ON bu.id = t.assigned_by
 `;
 
-// POST /api/tasks  (admin only)
+// ---------- helpers ----------
+
+async function getProjectOr404(projectId, res) {
+  const result = await pool.query("SELECT * FROM projects WHERE id = $1", [projectId]);
+  if (result.rows.length === 0) {
+    res.status(404).json({ message: "Project not found" });
+    return null;
+  }
+  return result.rows[0];
+}
+
+// True if the given user can view/act on this task: they're the assignee,
+// or they're the admin who owns the task's project.
+async function canAccessTask(task, user) {
+  if (task.assigned_to === user.id) return true;
+  if (user.role !== "admin") return false;
+  const project = await pool.query("SELECT created_by FROM projects WHERE id = $1", [
+    task.project_id,
+  ]);
+  return project.rows[0]?.created_by === user.id;
+}
+
+// ---------- controllers ----------
+
+// POST /api/tasks  (admin only) — body: { project_id, title, description, priority, deadline, assigned_to }
 async function createTask(req, res) {
   try {
-    const { title, description, priority, deadline, assigned_to } = req.body;
+    const { title, description, priority, deadline, assigned_to, project_id } = req.body;
 
-    if (!title || !assigned_to) {
-      return res.status(400).json({ message: "Title and assignee are required" });
+    if (!title || !assigned_to || !project_id) {
+      return res.status(400).json({ message: "Project, title and assignee are required" });
+    }
+
+    const project = await getProjectOr404(project_id, res);
+    if (!project) return;
+
+    if (project.created_by !== req.user.id) {
+      return res.status(403).json({ message: "Only the project owner can assign tasks in this project" });
     }
 
     const assignee = await pool.query(
-      "SELECT id FROM users WHERE id = $1 AND role = 'employee'",
-      [assigned_to]
+      `SELECT u.id FROM users u
+       JOIN project_members pm ON pm.user_id = u.id
+       WHERE u.id = $1 AND u.role = 'employee' AND pm.project_id = $2`,
+      [assigned_to, project_id]
     );
     if (assignee.rows.length === 0) {
-      return res.status(400).json({ message: "Assignee must be a valid employee" });
+      return res.status(400).json({ message: "Assignee must be a member of this project" });
     }
 
     const result = await pool.query(
-      `INSERT INTO tasks (title, description, priority, deadline, assigned_to, assigned_by)
-       VALUES ($1, $2, COALESCE($3, 'medium'), $4, $5, $6)
+      `INSERT INTO tasks (title, description, priority, deadline, assigned_to, assigned_by, project_id)
+       VALUES ($1, $2, COALESCE($3, 'medium'), $4, $5, $6, $7)
        RETURNING id`,
-      [title, description || null, priority, deadline || null, assigned_to, req.user.id]
+      [title, description || null, priority, deadline || null, assigned_to, req.user.id, project_id]
     );
 
     const taskId = result.rows[0].id;
@@ -46,21 +79,44 @@ async function createTask(req, res) {
   }
 }
 
-// GET /api/tasks
-// Admin: all tasks (optionally filter by employee). Employee: only their own tasks.
+// GET /api/tasks?project_id=&employee_id=
+// Admin: all tasks in the project they own (optionally filter by employee).
+// Employee: only their own tasks within a project they belong to.
 async function listTasks(req, res) {
   try {
-    let query = TASK_SELECT;
-    const params = [];
+    const { project_id, employee_id } = req.query;
+    if (!project_id) {
+      return res.status(400).json({ message: "project_id is required" });
+    }
+
+    const project = await getProjectOr404(project_id, res);
+    if (!project) return;
+
+    const isOwner = project.created_by === req.user.id;
+    let isMember = false;
+    if (!isOwner) {
+      const memberCheck = await pool.query(
+        "SELECT 1 FROM project_members WHERE project_id = $1 AND user_id = $2",
+        [project_id, req.user.id]
+      );
+      isMember = memberCheck.rows.length > 0;
+    }
+
+    if (!isOwner && !isMember) {
+      return res.status(403).json({ message: "You don't have access to this project" });
+    }
+
+    let query = `${TASK_SELECT} WHERE t.project_id = $1`;
+    const params = [project_id];
 
     if (req.user.role === "admin") {
-      if (req.query.employee_id) {
-        params.push(req.query.employee_id);
-        query += ` WHERE t.assigned_to = $${params.length}`;
+      if (employee_id) {
+        params.push(employee_id);
+        query += ` AND t.assigned_to = $${params.length}`;
       }
     } else {
       params.push(req.user.id);
-      query += ` WHERE t.assigned_to = $${params.length}`;
+      query += ` AND t.assigned_to = $${params.length}`;
     }
 
     query += " ORDER BY t.created_at DESC";
@@ -84,8 +140,7 @@ async function getTask(req, res) {
     }
 
     const task = result.rows[0];
-
-    if (req.user.role !== "admin" && task.assigned_to !== req.user.id) {
+    if (!(await canAccessTask(task, req.user))) {
       return res.status(403).json({ message: "You cannot view this task" });
     }
 
@@ -105,7 +160,7 @@ async function getTask(req, res) {
   }
 }
 
-// PATCH /api/tasks/:id/status  (employee updates own task; admin can too)
+// PATCH /api/tasks/:id/status  (employee updates own task; admin project owner can too)
 async function updateStatus(req, res) {
   try {
     const { id } = req.params;
@@ -122,7 +177,7 @@ async function updateStatus(req, res) {
     }
 
     const task = existing.rows[0];
-    if (req.user.role !== "admin" && task.assigned_to !== req.user.id) {
+    if (!(await canAccessTask(task, req.user))) {
       return res.status(403).json({ message: "You cannot update this task" });
     }
 
@@ -155,7 +210,7 @@ async function addComment(req, res) {
     }
 
     const task = existing.rows[0];
-    if (req.user.role !== "admin" && task.assigned_to !== req.user.id) {
+    if (!(await canAccessTask(task, req.user))) {
       return res.status(403).json({ message: "You cannot comment on this task" });
     }
 
@@ -179,10 +234,23 @@ async function addComment(req, res) {
   }
 }
 
-// GET /api/tasks/stats/overview  (admin only)
+// GET /api/tasks/stats/overview?project_id=  (admin, must own the project)
 async function stats(req, res) {
   try {
-    const perEmployee = await pool.query(`
+    const { project_id } = req.query;
+    if (!project_id) {
+      return res.status(400).json({ message: "project_id is required" });
+    }
+
+    const project = await getProjectOr404(project_id, res);
+    if (!project) return;
+
+    if (project.created_by !== req.user.id) {
+      return res.status(403).json({ message: "You don't have access to this project" });
+    }
+
+    const perEmployee = await pool.query(
+      `
       SELECT
         u.id AS employee_id,
         u.name AS employee_name,
@@ -191,14 +259,18 @@ async function stats(req, res) {
         COUNT(t.id) FILTER (WHERE t.status = 'in_progress') AS in_progress,
         COUNT(t.id) FILTER (WHERE t.status = 'done') AS done,
         COUNT(t.id) FILTER (WHERE t.deadline < CURRENT_DATE AND t.status != 'done') AS overdue
-      FROM users u
-      LEFT JOIN tasks t ON t.assigned_to = u.id
-      WHERE u.role = 'employee'
+      FROM project_members pm
+      JOIN users u ON u.id = pm.user_id
+      LEFT JOIN tasks t ON t.assigned_to = u.id AND t.project_id = pm.project_id
+      WHERE pm.project_id = $1
       GROUP BY u.id, u.name
       ORDER BY u.name ASC
-    `);
+      `,
+      [project_id]
+    );
 
-    const overall = await pool.query(`
+    const overall = await pool.query(
+      `
       SELECT
         COUNT(*) AS total,
         COUNT(*) FILTER (WHERE status = 'todo') AS todo,
@@ -206,7 +278,10 @@ async function stats(req, res) {
         COUNT(*) FILTER (WHERE status = 'done') AS done,
         COUNT(*) FILTER (WHERE deadline < CURRENT_DATE AND status != 'done') AS overdue
       FROM tasks
-    `);
+      WHERE project_id = $1
+      `,
+      [project_id]
+    );
 
     res.json({ overall: overall.rows[0], perEmployee: perEmployee.rows });
   } catch (err) {

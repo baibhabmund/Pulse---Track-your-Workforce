@@ -1,13 +1,13 @@
 import React, { useState } from "react";
 import api from "../api/axios.js";
 
-export default function CreateTaskForm({ employees, onCreated, onClose }) {
+export default function CreateTaskForm({ projectId, members, onCreated, onClose }) {
   const [form, setForm] = useState({
     title: "",
     description: "",
     priority: "medium",
     deadline: "",
-    assigned_to: employees[0]?.id || "",
+    assigned_to: members[0]?.id || "",
   });
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -25,7 +25,7 @@ export default function CreateTaskForm({ employees, onCreated, onClose }) {
     setSubmitting(true);
     setError("");
     try {
-      const res = await api.post("/tasks", form);
+      const res = await api.post("/tasks", { ...form, project_id: projectId });
       onCreated(res.data.task);
     } catch (err) {
       setError(err.response?.data?.message || "Could not create task");
@@ -87,14 +87,11 @@ export default function CreateTaskForm({ employees, onCreated, onClose }) {
 
           <label>
             Assign to
-            <select
-              value={form.assigned_to}
-              onChange={(e) => update("assigned_to", e.target.value)}
-            >
-              {employees.length === 0 && <option value="">No employees yet</option>}
-              {employees.map((emp) => (
-                <option key={emp.id} value={emp.id}>
-                  {emp.name} ({emp.email})
+            <select value={form.assigned_to} onChange={(e) => update("assigned_to", e.target.value)}>
+              {members.length === 0 && <option value="">No members yet</option>}
+              {members.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name} ({m.email})
                 </option>
               ))}
             </select>

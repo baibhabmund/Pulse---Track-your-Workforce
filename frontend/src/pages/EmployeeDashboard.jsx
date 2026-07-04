@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { useParams, Link } from "react-router-dom";
 import api from "../api/axios.js";
 import Navbar from "../components/Navbar.jsx";
 import TaskCard from "../components/TaskCard.jsx";
@@ -7,25 +8,41 @@ import { useAuth } from "../context/AuthContext.jsx";
 
 export default function EmployeeDashboard() {
   const { user } = useAuth();
+  const { projectId } = useParams();
+  const [project, setProject] = useState(null);
   const [tasks, setTasks] = useState([]);
   const [activeTaskId, setActiveTaskId] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    loadTasks();
-  }, []);
+    loadAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
 
-  async function loadTasks() {
+  async function loadAll() {
     setLoading(true);
     setError("");
     try {
-      const res = await api.get("/tasks");
-      setTasks(res.data.tasks);
+      const [projRes, taskRes] = await Promise.all([
+        api.get(`/projects/${projectId}`),
+        api.get("/tasks", { params: { project_id: projectId } }),
+      ]);
+      setProject(projRes.data.project);
+      setTasks(taskRes.data.tasks);
     } catch (err) {
       setError(err.response?.data?.message || "Could not load your tasks");
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function loadTasks() {
+    try {
+      const res = await api.get("/tasks", { params: { project_id: projectId } });
+      setTasks(res.data.tasks);
+    } catch (err) {
+      setError(err.response?.data?.message || "Could not load your tasks");
     }
   }
 
@@ -39,10 +56,14 @@ export default function EmployeeDashboard() {
     <div className="app-shell">
       <Navbar />
       <main className="dashboard">
+        <Link to="/dashboard" className="back-link">
+          ← My projects
+        </Link>
+
         <div className="dashboard-header">
           <div>
-            <h1>Hi {user?.name?.split(" ")[0]}</h1>
-            <p className="dashboard-subtitle">Here's what's on your plate.</p>
+            <h1>{project?.name || `Hi ${user?.name?.split(" ")[0]}`}</h1>
+            <p className="dashboard-subtitle">Here's what's on your plate for this project.</p>
           </div>
         </div>
 
@@ -62,9 +83,7 @@ export default function EmployeeDashboard() {
                   <span className="board-count">{columns[key].length}</span>
                 </div>
                 <div className="board-column-body">
-                  {columns[key].length === 0 && (
-                    <p className="empty-hint">Nothing here.</p>
-                  )}
+                  {columns[key].length === 0 && <p className="empty-hint">Nothing here.</p>}
                   {columns[key].map((task) => (
                     <TaskCard key={task.id} task={task} onOpen={(t) => setActiveTaskId(t.id)} />
                   ))}
